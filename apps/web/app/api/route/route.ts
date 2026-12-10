@@ -1,6 +1,17 @@
 import { NextResponse } from "next/server";
 
 type RequestBody = { origin?: string; destination?: string; mode?: "commuter" | "car" | "motorbike" };
+type GoogleRouteResponse = {
+  error?: { message?: string };
+  routes?: Array<{
+    duration?: string;
+    staticDuration?: string;
+    distanceMeters?: number;
+    polyline?: { encodedPolyline?: string };
+    transitFare?: { currencyCode?: string; units?: string; nanos?: number };
+    travelAdvisory?: { speedReadingIntervals?: Array<{ startPolylinePointIndex?: number; endPolylinePointIndex: number; speed: string }> };
+  }>;
+};
 const NAIROBI = { minLat: -1.55, maxLat: -1.12, minLng: 36.62, maxLng: 37.12 };
 
 function isNairobiAddress(value: string) {
@@ -33,37 +44,40 @@ export async function POST(request: Request) {
   }
 
   try {
-    const response = await fetch("https://routes.googleapis.com/directions/v2:computeRoutes", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Goog-Api-Key": apiKey,
-        "X-Goog-FieldMask": "routes.duration,routes.staticDuration,routes.distanceMeters,routes.polyline.encodedPolyline,routes.travelAdvisory.speedReadingIntervals",
-      },
-      body: JSON.stringify({
-        origin: { address: origin },
-        destination: { address: destination },
-        travelMode: body.mode === "commuter" ? "TRANSIT" : body.mode === "motorbike" ? "TWO_WHEELER" : "DRIVE",
-        ...(body.mode === "commuter" ? {} : { routingPreference: "TRAFFIC_AWARE", extraComputations: ["TRAFFIC_ON_POLYLINE"] }),
-        polylineQuality: "HIGH_QUALITY",
-      }),
-      cache: "no-store",
-      signal: AbortSignal.timeout(15_000),
-    });
-
-    const result = await response.json() as {
-      error?: { message?: string };
-      routes?: Array<{
-        duration?: string;
-        staticDuration?: string;
-        distanceMeters?: number;
-        polyline?: { encodedPolyline?: string };
-        travelAdvisory?: { speedReadingIntervals?: Array<{ startPolylinePointIndex?: number; endPolylinePointIndex: number; speed: string }> };
-      }>;
+    const fieldMask = "routes.duration,routes.staticDuration,routes.distanceMeters,routes.polyline.encodedPolyline,routes.travelAdvisory.speedReadingIntervals";
+    const requestGoogleRoute = async (travelMode: "TRANSIT" | "DRIVE" | "TWO_WHEELER") => {
+      const response = await fetch("https://routes.googleapis.com/directions/v2:computeRoutes", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Goog-Api-Key": apiKey,
+          "X-Goog-FieldMask": travelMode === "TRANSIT" ? `${fieldMask},routes.transitFare` : fieldMask,
+        },
+        body: JSON.stringify({
+          origin: { address: origin },
+          destination: { address: destination },
+          travelMode,
+          ...(travelMode === "TRANSIT" ? {} : { routingPreference: "TRAFFIC_AWARE", extraComputations: ["TRAFFIC_ON_POLYLINE"] }),
+          polylineQuality: "HIGH_QUALITY",
+        }),
+        cache: "no-store",
+        signal: AbortSignal.timeout(15_000),
+      });
+      return { response, result: await response.json() as GoogleRouteResponse };
     };
+
+    const travelMode = body.mode === "commuter" ? "TRANSIT" : body.mode === "motorbike" ? "TWO_WHEELER" : "DRIVE";
+    let { response, result } = await requestGoogleRoute(travelMode);
+    let roadTrafficFallback = false;
+    if (body.mode === "commuter" && (!response.ok || !result.routes?.length)) {
+      const fallback = await requestGoogleRoute("DRIVE");
+      response = fallback.response;
+      result = fallback.result;
+      roadTrafficFallback = response.ok && Boolean(result.routes?.length);
+    }
     if (!response.ok) {
       console.error("Google Routes API request failed:", response.status, result.error?.message);
-      return NextResponse.json({ error: response.status === 400 ? (body.mode === "commuter" ? "Transit routing is unavailable for these Nairobi stops. Try a nearby landmark." : "Google could not match those addresses. Try adding a neighborhood or landmark.") : "Google live routing is temporarily unavailable." }, { status: 502 });
+      return NextResponse.json({ error: response.status === 400 ? "Google rejected this route request. Check that Routes API is enabled and try again." : "Google live routing is temporarily unavailable." }, { status: 502 });
     }
 
     const route = result.routes?.[0];
@@ -75,6 +89,8 @@ export async function POST(request: Request) {
       distanceKm: route.distanceMeters / 1000,
       durationSeconds: Number.parseInt(route.duration, 10),
       typicalDurationSeconds: Number.parseInt(route.staticDuration ?? route.duration, 10),
+      transitFareKes: !roadTrafficFallback && route.transitFare?.currencyCode === "KES" ? Number(route.transitFare.units ?? 0) + (route.transitFare.nanos ?? 0) / 1_000_000_000 : undefined,
+      roadTrafficFallback,
       trafficIntervals: route.travelAdvisory?.speedReadingIntervals ?? [],
       provider: "Google Routes API",
       updatedAt: new Date().toISOString(),

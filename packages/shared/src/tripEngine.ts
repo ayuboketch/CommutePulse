@@ -14,6 +14,7 @@ export interface TripEstimateInput {
   distanceKm: number;
   targetArrival: Date;
   baseFareKes: number;
+  liveFareKes?: number;
   currentPetrolPrice: number;
   currentDieselPrice: number;
   baselineDieselPrice: number;
@@ -101,12 +102,12 @@ export function calculateMultiModalTrip(input: TripEstimateInput): TripEstimateO
   let estimatedCostKes: number;
   let fareAdjustmentBadge: string | null = null;
   if (input.mode === "commuter") {
-    const liveFare = input.hazards.find((hazard) => hazard.report_type === "fare_spike" && hazard.verified_fare_kes != null)?.verified_fare_kes;
+    const liveFare = input.hazards.find((hazard) => hazard.report_type === "fare_spike" && hazard.verified_fare_kes != null)?.verified_fare_kes ?? input.liveFareKes;
     const peakBump = window === "morning_rush" || window === "evening_rush" ? 20 : 0;
     const dieselDelta = input.currentDieselPrice - input.baselineDieselPrice;
     const fuelStep = dieselDelta >= 10 ? (input.distanceKm > 15 ? 20 : 10) : dieselDelta >= 5 ? 10 : 0;
     estimatedCostKes = liveFare ?? input.baseFareKes + peakBump + fuelStep;
-    if (liveFare != null) fareAdjustmentBadge = "LIVE STAGE VERIFIED";
+    if (liveFare != null) fareAdjustmentBadge = input.liveFareKes != null ? "LIVE TRANSIT FARE" : "LIVE STAGE VERIFIED";
     else if (fuelStep > 0) fareAdjustmentBadge = `+KES ${fuelStep} FUEL ADJ`;
   } else {
     const pumpPrice = input.fuelType === "diesel" ? input.currentDieselPrice : input.currentPetrolPrice;
